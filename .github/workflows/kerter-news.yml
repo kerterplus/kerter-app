@@ -1,0 +1,71 @@
+# Kerter news bot: hourly sports news to Telegram, no Muse tokens.
+# Fetcher + Gemini rewrite + Telegram publish, then the updated state
+# file is committed back so the next run knows what was posted.
+name: Kerter News Bot
+
+on:
+  schedule:
+    # Every hour, at minute 22 (UTC), to spread load off the hour.
+    - cron: "22 * * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "news-bot/**"
+      - ".github/workflows/kerter-news.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kerter-news
+  cancel-in-progress: false
+
+jobs:
+  news:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: news-bot
+    env:
+      GEMINI_MODEL: gemini-3.5-flash-lite
+      # Repo variable NEWS_BOT_DRY_RUN controls publishing.
+      # Unset (or "true") = dry run: prints what would be published,
+      # publishes nothing, commits nothing. Set it to "false" in the
+      # repo variables to go live.
+      DRY_RUN: ${{ vars.NEWS_BOT_DRY_RUN || 'true' }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch candidates
+        run: |
+          echo "--- fetcher (per-source log) ---"
+          python3 kerter_telegram_news.py --candidates --limit 5 --max-age-hours 12 2>&1 | tee fetcher.log
+          echo "--- candidates ---"
+          python3 -c "import json; d=json.load(open('telegram-news-candidates.json')); [print('- ['+c['source']+'] '+c['title']+' | foto: '+(c.get('image_best') or 'sin foto')) for c in d.get('candidates',[])]"
+
+      - name: Select, rewrite and publish
+        run: python3 news_bot.py
+
+      - name: Commit updated state (live runs only)
+        if: env.DRY_RUN != 'true'
+        run: |
+          git config user.name "kerter-news-bot"
+          git config user.email "kerter-news-bot@users.noreply.github.com"
+          git add telegram-news-state.json
+          if git diff --cached --quiet; then
+            echo "state unchanged, nothing to commit"
+          else
+            git commit -m "news-bot: mark posted stories [skip ci]"
+            git push
+          fi
